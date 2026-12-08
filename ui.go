@@ -49,6 +49,7 @@ type API interface {
 	Tasks(ctx context.Context) ([]Task, error)
 	Projects(ctx context.Context) ([]Project, error)
 	QuickAdd(ctx context.Context, text string) (Task, error)
+	AddTask(ctx context.Context, fields map[string]any) (Task, error)
 	Update(ctx context.Context, id string, fields map[string]any) (Task, error)
 	Move(ctx context.Context, id, projectID string) error
 	Close(ctx context.Context, id string) error
@@ -91,6 +92,33 @@ type model struct {
 	undo   []Task
 	status string
 	err    string
+
+	ai      AIFunc               // nil: no AI fallback
+	aiSeq   int                  // debounce generation
+	aiState string               // "", "waiting", "asking", or an error
+	aiCache map[string]*aiResult // keyed by the text sent
+	aiForce bool                 // ctrl+a: ask the AI even for English
+	pending *pendingAdd          // enter pressed while the AI was still out
+}
+
+// pendingAdd is an add waiting for the AI's answer.
+type pendingAdd struct {
+	spec    addSpec
+	text    string // what the AI was asked
+	raw     string // the whole input, for the quick-add fallback
+	view    int
+	project string
+}
+
+type aiTickMsg struct {
+	seq  int
+	text string
+}
+
+type aiMsg struct {
+	text string
+	res  *aiResult
+	err  error
 }
 
 // row is a visible line: a group header or a task (with its depth).
@@ -127,6 +155,8 @@ func newModel(api API, linksPath string) model {
 		projects:  map[string]Project{},
 		links:     map[string]MailLink{},
 		input:     ti,
+		ai:        aiFromEnv(),
+		aiCache:   map[string]*aiResult{},
 		w:         80,
 		h:         24,
 	}
@@ -196,6 +226,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.load()
 		}
 		return m, nil
+	case aiTickMsg:
+		if msg.seq != m.aiSeq || m.mode != modeInput || m.inputKind != inAdd {
+			return m, nil
+		}
+		m.aiState = "asking"
+		return m, m.askAI(msg.text)
+	case aiMsg:
+		if msg.err != nil {
+			if m.pending != nil && m.pending.text == msg.text {
+				p := m.pending
+				m.pending = nil
+				m.status = ""
+				return m, m.quickAdd(p.raw, p.view, p.project, " (AI: "+msg.err.Error()+"; sent as typed)")
+			}
+			m.aiState = msg.err.Error()
+			return m, nil
+		}
+		m.aiCache[msg.text] = msg.res
+		if m.aiState == "asking" {
+			m.aiState = ""
+		}
+		if p := m.pending; p != nil && p.text == msg.text {
+			m.pending = nil
+			return m, m.addAI(p, msg.res)
+		}
+		return m, nil
+	case opAddMsg:
+		return m.Update(opMsg{what: msg.what, err: msg.err, reload: true})
 	case tea.KeyPressMsg:
 		return m.key(msg)
 	}
@@ -473,6 +531,7 @@ func (m *model) setView(v int) {
 func (m *model) startInput(kind, id, value, placeholder string) tea.Cmd {
 	m.mode = modeInput
 	m.inputKind, m.inputID = kind, id
+	m.aiForce, m.aiState = false, ""
 	m.input.Placeholder = placeholder
 	m.input.SetValue(value)
 	m.input.CursorEnd()
@@ -699,9 +758,21 @@ func (m model) inputKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		m.input.Blur()
 		return m, m.submit(strings.TrimSpace(m.input.Value()))
+	case "ctrl+a":
+		if m.inputKind == inAdd {
+			if m.ai == nil {
+				m.aiState = "AI off (needs aichat; TODOIST_TUI_AI=off disables)"
+				return m, nil
+			}
+			m.aiForce = true
+			return m, m.scheduleAI(0)
+		}
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(k)
+	if m.inputKind == inAdd {
+		return m, tea.Batch(cmd, m.scheduleAI(aiDebounce))
+	}
 	if m.inputKind == inFilter {
 		m.filter = m.input.Value()
 		m.cur, m.top = 0, 0
@@ -724,19 +795,20 @@ func (m *model) submit(v string) tea.Cmd {
 			return nil
 		}
 		project := ""
-		if m.view == viewProject && !strings.Contains(v, "#") {
+		if m.view == viewProject {
 			project = m.projID
 		}
-		if m.view == viewToday && !hasDate.MatchString(v) {
-			v += " today"
-		}
-		return op("added "+short(v), true, func(ctx context.Context) error {
-			t, err := api.QuickAdd(ctx, v)
-			if err != nil || project == "" || t.ProjectID == project {
-				return err
+		p := m.plan(v)
+		if p.Source == srcAsking {
+			m.pending = &pendingAdd{spec: p.Spec, text: p.Spec.Rest, raw: v, view: m.view, project: project}
+			m.status = "asking AI…"
+			if m.aiState == "asking" {
+				return nil // answer on its way
 			}
-			return api.Move(ctx, t.ID, project)
-		})
+			m.aiState = "asking"
+			return m.askAI(p.Spec.Rest)
+		}
+		return m.savePlan(p, v, m.view, project, "")
 	case inEdit:
 		if v == "" {
 			return nil
@@ -763,6 +835,100 @@ func (m *model) submit(v string) tea.Cmd {
 		})
 	}
 	return nil
+}
+
+// quickAdd sends text to Todoist's quick add, which parses it.
+func (m *model) quickAdd(v string, view int, project, note string) tea.Cmd {
+	if strings.Contains(v, "#") {
+		project = ""
+	}
+	if view == viewToday && !hasDate.MatchString(v) {
+		v += " today"
+	}
+	api := m.api
+	mm := *m
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		t, err := api.QuickAdd(ctx, v)
+		if err == nil && project != "" && t.ProjectID != project {
+			if err = api.Move(ctx, t.ID, project); err == nil {
+				t.ProjectID = project
+			}
+		}
+		if err != nil {
+			return opAddMsg{what: "add " + short(v), err: err}
+		}
+		return opAddMsg{what: mm.addedWhat(t) + note}
+	}
+}
+
+// addAI adds a task the AI parsed once its answer is in.
+func (m *model) addAI(p *pendingAdd, r *aiResult) tea.Cmd {
+	m.status = ""
+	pl := addPlan{Spec: p.spec, Title: strings.TrimSpace(r.Content), When: aiWhen(r), Source: srcAI}
+	if pl.When.None() && p.view == viewToday {
+		pl.When.Date = day(m.now())
+	}
+	return m.savePlan(pl, p.raw, p.view, p.project, "")
+}
+
+// savePlan saves what the add panel showed.
+func (m *model) savePlan(p addPlan, raw string, view int, project, note string) tea.Cmd {
+	if p.Source == srcTodoist {
+		return m.quickAdd(raw, view, project, note)
+	}
+	if p.Source == srcAI {
+		note += " ✨"
+	}
+	f := p.fields(project)
+	api := m.api
+	mm := *m
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		t, err := api.AddTask(ctx, f)
+		if err != nil {
+			return opAddMsg{what: "add " + short(p.Title), err: err}
+		}
+		return opAddMsg{what: mm.addedWhat(t) + note}
+	}
+}
+
+// scheduleAI asks the AI about the add text after a pause in typing.
+func (m *model) scheduleAI(wait time.Duration) tea.Cmd {
+	m.aiSeq++
+	if m.ai == nil {
+		return nil
+	}
+	rest := splitAdd(m.input.Value(), m.projList).Rest
+	if rest == "" || !(m.aiForce || needsAI(rest)) {
+		m.aiState = ""
+		return nil
+	}
+	if _, ok := m.aiCache[rest]; ok {
+		m.aiState = ""
+		return nil
+	}
+	m.aiState = "waiting"
+	seq := m.aiSeq
+	if wait == 0 {
+		return func() tea.Msg { return aiTickMsg{seq, rest} }
+	}
+	return tea.Tick(wait, func(time.Time) tea.Msg { return aiTickMsg{seq, rest} })
+}
+
+func (m *model) askAI(text string) tea.Cmd {
+	ai, now := m.ai, m.now()
+	return func() tea.Msg {
+		r, err := ai(text, now)
+		return aiMsg{text, r, err}
+	}
+}
+
+type opAddMsg struct {
+	what string
+	err  error
 }
 
 func (m model) pickerKey(s string) (tea.Model, tea.Cmd) {
@@ -826,6 +992,9 @@ func (m model) View() tea.View {
 }
 
 func (m model) render() string {
+	if m.mode == modeInput && m.inputKind == inAdd {
+		return m.addPanel()
+	}
 	var b strings.Builder
 	b.WriteString(m.tabs())
 	b.WriteString("\n")
@@ -1093,6 +1262,9 @@ func (m *model) footer() string {
 	switch m.mode {
 	case modeInput:
 		s = " enter:Save esc:Cancel"
+		if m.inputKind == inAdd && m.ai != nil {
+			s += " ctrl+a:AI"
+		}
 	case modePicker:
 		s = " j/k:Move enter:Open esc:Back"
 	}
@@ -1109,7 +1281,9 @@ const helpText = `todoist-tui
   x / space   complete        u          undo the last completion
   a           add (natural language: "call bob fri 3pm #Work p1 @phone")
               in Today without a date it is due today;
-              in a project without #Project it goes there
+              in a project without #Project it goes there;
+              the footer previews it; other languages go via aichat
+              (ctrl+a forces the AI)
   e           edit text       d          due date (empty: none)
   p           cycle priority  D          delete (asks)
   o           open in Todoist l          open the link in the description

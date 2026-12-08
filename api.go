@@ -225,6 +225,14 @@ func (c *Client) QuickAdd(ctx context.Context, text string) (Task, error) {
 	return t, err
 }
 
+// AddTask adds a task from explicit fields (content, due_string,
+// due_date, due_datetime, project_id, labels, priority, description).
+func (c *Client) AddTask(ctx context.Context, fields map[string]any) (Task, error) {
+	var t Task
+	err := c.do(ctx, http.MethodPost, "/tasks", fields, &t)
+	return t, err
+}
+
 // Update changes a task's fields (content, description, due_string,
 // priority, labels).
 func (c *Client) Update(ctx context.Context, id string, fields map[string]any) (Task, error) {

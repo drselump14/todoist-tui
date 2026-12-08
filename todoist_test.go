@@ -42,6 +42,10 @@ func TestClient(t *testing.T) {
 			var b map[string]string
 			json.NewDecoder(r.Body).Decode(&b)
 			json.NewEncoder(w).Encode(Task{ID: "9", Content: b["text"]})
+		case "POST /tasks":
+			var b map[string]any
+			json.NewDecoder(r.Body).Decode(&b)
+			json.NewEncoder(w).Encode(Task{ID: "10", Content: b["content"].(string)})
 		case "POST /tasks/9":
 			json.NewEncoder(w).Encode(Task{ID: "9"})
 		case "POST /tasks/9/close", "POST /tasks/9/reopen", "POST /tasks/9/move":
@@ -66,6 +70,9 @@ func TestClient(t *testing.T) {
 	}
 	if nt, err := c.QuickAdd(ctx, "buy milk tomorrow"); err != nil || nt.ID != "9" {
 		t.Fatalf("quick add: %v %+v", err, nt)
+	}
+	if nt, err := c.AddTask(ctx, map[string]any{"content": "歯医者"}); err != nil || nt.ID != "10" || nt.Content != "歯医者" {
+		t.Fatalf("add task: %v %+v", err, nt)
 	}
 	if _, err := c.Update(ctx, "9", map[string]any{"priority": 4}); err != nil {
 		t.Fatal(err)
@@ -142,6 +149,15 @@ func (f *fakeAPI) QuickAdd(_ context.Context, text string) (Task, error) {
 	f.mu.Unlock()
 	return t, nil
 }
+func (f *fakeAPI) AddTask(_ context.Context, fields map[string]any) (Task, error) {
+	b, _ := json.Marshal(fields)
+	f.log("addtask " + string(b))
+	t := Task{ID: "new", Content: fields["content"].(string), ProjectID: "inbox"}
+	f.mu.Lock()
+	f.tasks = append(f.tasks, t)
+	f.mu.Unlock()
+	return t, nil
+}
 func (f *fakeAPI) Update(_ context.Context, id string, fields map[string]any) (Task, error) {
 	b, _ := json.Marshal(fields)
 	f.log("update " + id + " " + string(b))
@@ -208,6 +224,7 @@ func fixture(t *testing.T) (*fakeAPI, model) {
 	m := newModel(f, links)
 	m.now = func() time.Time { return now }
 	m.opener = func(string) error { return nil }
+	m.ai = nil // never the real aichat
 	m.w, m.h = 100, 30
 	return f, run(t, m, m.load())
 }
@@ -361,19 +378,20 @@ func TestAddEditDuePriorityDelete(t *testing.T) {
 	m = press(t, m, "a")
 	m = typeText(t, m, "water plants")
 	m = press(t, m, "enter")
-	if !f.called("add water plants today") {
+	if !f.called(`addtask {"content":"water plants","due_date":"2026-12-06"}`) {
 		t.Fatal("adding in Today makes it due today:", f.calls)
 	}
 	m = press(t, m, "a")
 	m = typeText(t, m, "dentist fri 3pm")
 	m = press(t, m, "enter")
-	if !f.called("add dentist fri 3pm") {
-		t.Fatal("a date given is kept:", f.calls)
+	fri3 := time.Date(2026, 12, 11, 15, 0, 0, 0, time.Local).UTC().Format(time.RFC3339)
+	if !f.called(`addtask {"content":"dentist","due_datetime":"` + fri3 + `"}`) {
+		t.Fatal("the date shown is the date saved:", f.calls)
 	}
 	m = press(t, m, "c", "j", "enter", "a")
 	m = typeText(t, m, "write report")
 	m = press(t, m, "enter")
-	if !f.called("add write report") || !f.called("move new work") {
+	if !f.called(`addtask {"content":"write report","project_id":"work"}`) {
 		t.Fatal("adding in a project puts it there:", f.calls)
 	}
 
